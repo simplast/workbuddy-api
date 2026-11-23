@@ -281,10 +281,33 @@ async function pipeCodeBuddyStream({
     cancelReader();
   });
 
+  // Set when the client's socket buffer is full; the read loop then pauses
+  // upstream instead of letting the response buffer grow without bound.
+  let backpressure = false;
+
+  function writeRaw(line) {
+    if (res.writableEnded || res.destroyed) return;
+    if (!res.write(line)) backpressure = true;
+  }
+
+  function waitForDrain() {
+    if (!backpressure) return Promise.resolve();
+    backpressure = false;
+    return new Promise((resolve) => {
+      const done = () => {
+        res.off("drain", done);
+        res.off("close", done);
+        resolve();
+      };
+      res.once("drain", done);
+      res.once("close", done);
+    });
+  }
+
   function writeDataEvent(dataStr) {
     const line = `data: ${dataStr}\n\n`;
     if (pipeLogLines) pipeLogLines.push(line);
-    res.write(line);
+    writeRaw(line);
   }
 
   /** Parse once → normalize → optional debug agg → stringify once. */
@@ -358,12 +381,15 @@ async function pipeCodeBuddyStream({
 
         const dataMatch = trimmed.match(/^data:\s?(.*)$/);
         if (!dataMatch) {
-          res.write(`${line}\n`);
+          writeRaw(`${line}\n`);
           continue;
         }
 
         handleDataPayload(dataMatch[1]);
       }
+
+      await waitForDrain();
+      if (clientAborted) break;
     }
 
     if (pipeBuf.trim()) {
@@ -372,16 +398,14 @@ async function pipeCodeBuddyStream({
       if (dataMatch) {
         handleDataPayload(dataMatch[1]);
       } else {
-        res.write(pipeBuf);
+        writeRaw(pipeBuf);
       }
     }
   } catch (e) {
     if (!timedOut && !clientAborted) {
       console.error("[stream pipe error]", e.message);
-      try {
-        const errChunk = { error: { message: e.message, type: "stream_error" } };
-        res.write(`data: ${JSON.stringify(errChunk)}\n\n`);
-      } catch {}
+      const errChunk = { error: { message: e.message, type: "stream_error" } };
+      writeRaw(`data: ${JSON.stringify(errChunk)}\n\n`);
     }
   } finally {
     clearInterval(watchdog);
@@ -389,16 +413,12 @@ async function pipeCodeBuddyStream({
   }
 
   if (timedOut) {
-    try {
-      const errChunk = {
-        error: { message: "Stream timeout", type: "stream_error" },
-      };
-      res.write(`data: ${JSON.stringify(errChunk)}\n\n`);
-    } catch {}
+    const errChunk = { error: { message: "Stream timeout", type: "stream_error" } };
+    writeRaw(`data: ${JSON.stringify(errChunk)}\n\n`);
   } else if (!sentDone && !clientAborted) {
     writeDataEvent("[DONE]");
   }
-  res.end();
+  if (!res.writableEnded && !res.destroyed) res.end();
 
   saveOpenAIStreamDebugLog(
     requestId,

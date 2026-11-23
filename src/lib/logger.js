@@ -16,25 +16,57 @@ let totalCredit = 0;
 // the event loop on the request path.
 let writeQueue = Promise.resolve();
 
+// Rotation is byte-budget driven: we keep an in-memory estimate of the file
+// size so the hot path never stats the log file. -1 means "unknown, stat once
+// on the next write" (startup, or after an external change).
+let logBytes = -1;
+
+// Bound the queue: a stalled disk must not let pending records grow forever.
+const MAX_PENDING_WRITES = 500;
+let pendingWrites = 0;
+let droppedWrites = 0;
+
 async function rotateIfNeeded() {
   try {
     const stat = await fsp.stat(LOG_FILE);
+    logBytes = stat.size;
     if (stat.size < MAX_LOG_SIZE) return;
+    // Rotate: requests.jsonl → requests.jsonl.1 (overwrite old)
     await fsp.rename(LOG_FILE, LOG_FILE_OLD);
+    logBytes = 0;
   } catch {
-    /* file may not exist yet */
+    // File may not exist yet, or is being rotated by something else.
+    logBytes = 0;
   }
 }
 
 function enqueueLogWrite(line) {
-  writeQueue = writeQueue
-    .then(async () => {
-      await rotateIfNeeded();
+  if (pendingWrites >= MAX_PENDING_WRITES) {
+    droppedWrites++;
+    if (droppedWrites === 1 || droppedWrites % 100 === 0) {
+      console.error(
+        `[log write error] queue full (${MAX_PENDING_WRITES}), dropped ${droppedWrites} record(s)`,
+      );
+    }
+    return;
+  }
+
+  const bytes = Buffer.byteLength(line);
+  pendingWrites++;
+  writeQueue = writeQueue.then(async () => {
+    try {
+      if (logBytes < 0 || logBytes + bytes > MAX_LOG_SIZE) {
+        await rotateIfNeeded();
+      }
       await fsp.appendFile(LOG_FILE, line);
-    })
-    .catch((e) => {
+      logBytes += bytes;
+    } catch (e) {
       console.error("[log write error]", e.message);
-    });
+      logBytes = -1; // resync from disk on the next write
+    } finally {
+      pendingWrites--;
+    }
+  });
 }
 
 function ts(now = new Date()) {

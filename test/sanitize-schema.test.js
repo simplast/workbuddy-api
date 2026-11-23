@@ -51,4 +51,48 @@ describe("sanitizeSchema", () => {
     assert.equal(schema.type, "object");
     assert.deepEqual(schema.properties, {});
   });
+
+  it("merges allOf branches instead of keeping only the first", () => {
+    const schema = {
+      allOf: [
+        { type: "object", properties: { a: { type: "string" } } },
+        { properties: { b: { type: "number" } }, required: ["a"] },
+      ],
+    };
+    sanitizeSchema(schema);
+    assert.equal("allOf" in schema, false);
+    assert.equal(schema.type, "object");
+    assert.deepEqual(Object.keys(schema.properties).sort(), ["a", "b"]);
+    assert.deepEqual(schema.required, ["a"]);
+  });
+
+  it("unions same-type enum branches losslessly", () => {
+    const oneOf = { oneOf: [{ const: "a" }, { const: "b" }, { enum: ["c"] }] };
+    sanitizeSchema(oneOf);
+    assert.deepEqual(oneOf.enum, ["a", "b", "c"]);
+    assert.equal("oneOf" in oneOf, false);
+    assert.equal("const" in oneOf, false);
+
+    const typed = {
+      anyOf: [
+        { type: "string", enum: ["x"] },
+        { type: "string", enum: ["y"] },
+      ],
+    };
+    sanitizeSchema(typed);
+    assert.equal(typed.type, "string");
+    assert.deepEqual(typed.enum, ["x", "y"]);
+  });
+
+  it("keeps the first branch when a multi-type union cannot be represented", () => {
+    const schema = { oneOf: [{ type: "string" }, { type: "number" }] };
+    sanitizeSchema(schema);
+    assert.equal(schema.type, "string");
+    assert.equal("oneOf" in schema, false);
+  });
+
+  it("returns the schema so callers can chain", () => {
+    const schema = { type: "object" };
+    assert.equal(sanitizeSchema(schema), schema);
+  });
 });

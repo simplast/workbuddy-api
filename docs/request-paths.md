@@ -23,7 +23,12 @@
         │   }
         │
         ├── tool_choice 非字符串 → 强制 "auto"
-        ├── tools 中的 JSON Schema 清洗（anyOf/oneOf/allOf/const/$schema/$ref）
+        ├── tools 中的 JSON Schema 清洗（sanitizeSchema）
+        │     ├─ allOf → 合并（properties 合并 / required 求并集）
+        │     ├─ anyOf / oneOf 单支 → 上提合并
+        │     ├─ anyOf / oneOf 多支同类型字面量 → 合并为单个 enum（无损）
+        │     ├─ anyOf / oneOf 其余多支 → 取第一支（console.warn 一次）
+        │     └─ 删除 const / $schema；$ref → 开放式 object（console.warn 一次）
         │
         ├── if (upstreamBody.messages)
         │     ├── normalizeOpenAIMessages(messages)      ← 修正非标准格式 +
@@ -69,6 +74,7 @@ upstream SSE stream
         │
         ├── 120 秒看门狗超时 → 向客户端写 SSE error 后结束
         ├── 客户端断开 → AbortSignal + reader.cancel()
+        ├── 背压：res.write() 返回 false → 暂停读上游，等 drain/close 后继续
         │
         ├── 流结束但 [DONE] 未发送且未中断 → 补发 [DONE]
         │
