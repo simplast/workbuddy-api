@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import fsp from "node:fs/promises";
 import path from "node:path";
 
 const LOG_DIR = path.resolve("logs");
@@ -11,15 +12,29 @@ if (!fs.existsSync(LOG_DIR)) fs.mkdirSync(LOG_DIR, { recursive: true });
 // 程序运行以来累计金额
 let totalCredit = 0;
 
-function rotateIfNeeded() {
+// Serialize disk writes so rotation + append stay ordered without blocking
+// the event loop on the request path.
+let writeQueue = Promise.resolve();
+
+async function rotateIfNeeded() {
   try {
-    const stat = fs.statSync(LOG_FILE);
+    const stat = await fsp.stat(LOG_FILE);
     if (stat.size < MAX_LOG_SIZE) return;
-    // Rotate: requests.jsonl → requests.jsonl.1 (overwrite old)
-    fs.renameSync(LOG_FILE, LOG_FILE_OLD);
+    await fsp.rename(LOG_FILE, LOG_FILE_OLD);
   } catch {
     /* file may not exist yet */
   }
+}
+
+function enqueueLogWrite(line) {
+  writeQueue = writeQueue
+    .then(async () => {
+      await rotateIfNeeded();
+      await fsp.appendFile(LOG_FILE, line);
+    })
+    .catch((e) => {
+      console.error("[log write error]", e.message);
+    });
 }
 
 function ts(now = new Date()) {
@@ -134,12 +149,7 @@ export function logRequest({ model, startTime, usage, ctx }) {
       credit: credit ?? null,
       total_tokens: usage.total_tokens ?? inp + out,
     };
-    try {
-      rotateIfNeeded();
-      fs.appendFileSync(LOG_FILE, JSON.stringify(record) + "\n");
-    } catch (e) {
-      console.error("[log write error]", e.message);
-    }
+    enqueueLogWrite(JSON.stringify(record) + "\n");
   }
 
   console.log(parts.join(" "));

@@ -4,10 +4,11 @@ import { fetchUpstream, providerFor } from "../lib/upstream.js";
 import { logRequest } from "../lib/logger.js";
 import { replaceSystemPrompt, filterContentMessages } from "../lib/prompt.js";
 import { normalizeOpenAIMessages } from "../lib/normalize.js";
+import { sanitizeSchema } from "../lib/sanitize-schema.js";
 import {
   readSSEStream,
   aggregateSSEChunks,
-  normalizeSSEData,
+  normalizeSSEObject,
 } from "../lib/sse.js";
 import {
   makeRequestId,
@@ -15,6 +16,7 @@ import {
   saveOpenAIStreamDebugLog,
   saveOpenAINonStreamDebugLog,
   CAPTURE_FULL_SSE_DEBUG,
+  ENABLE_DEBUG_DUMPS,
 } from "../lib/debug.js";
 
 /**
@@ -116,12 +118,19 @@ async function handleCodeBuddyRequest({
   // cache is flaky".
   try {
     const sys = upstreamBody.messages?.filter((m) => m.role === "system" || m.role === "developer") || [];
-    const sysHash = crypto.createHash("sha256").update(JSON.stringify(sys)).digest("hex").slice(0, 12);
+    // System prompts are text — safe to hash directly. Skip full JSON.stringify
+    // of multimodal bodies (base64 images) for bodyHash.
+    const sysHash = crypto
+      .createHash("sha256")
+      .update(cheapMessageFingerprint(sys))
+      .digest("hex")
+      .slice(0, 12);
     const msgCount = upstreamBody.messages?.length ?? 0;
     const bodyHash = crypto
       .createHash("sha256")
-      .update(JSON.stringify(upstreamBody.messages ?? []))
-      .digest("hex").slice(0, 12);
+      .update(cheapMessageFingerprint(upstreamBody.messages ?? []))
+      .digest("hex")
+      .slice(0, 12);
     // Same derivation the provider uses for X-Conversation-ID, so the log
     // shows exactly which upstream cache bucket the request landed in.
     const provider = providerFor(upstreamBody.model || "");
@@ -131,8 +140,15 @@ async function handleCodeBuddyRequest({
     req.__reqCtx = { convId, sysHash, bodyHash, msgCount };
   } catch { /* diagnostics only */ }
 
+  // Abort upstream fetch + body when the client disconnects.
+  const clientAc = new AbortController();
+  const onClientClose = () => {
+    if (!res.writableEnded) clientAc.abort();
+  };
+  res.on("close", onClientClose);
+
   try {
-    const upstream = await fetchUpstream(upstreamBody);
+    const upstream = await fetchUpstream(upstreamBody, { signal: clientAc.signal });
     if (!upstream.ok) {
       const errText = await upstream.text();
       console.error(`[upstream ${upstream.status}]`, errText);
@@ -142,33 +158,75 @@ async function handleCodeBuddyRequest({
     }
 
     if (wantStream) {
-      return pipeCodeBuddyStream({
+      await pipeCodeBuddyStream({
         res,
         upstream,
         upstreamBody,
         startTime,
         requestId,
         reqCtx: req.__reqCtx,
+        clientSignal: clientAc.signal,
       });
     } else {
-      return aggregateCodeBuddyNonStream({
+      await aggregateCodeBuddyNonStream({
         res,
         upstream,
         upstreamBody,
         startTime,
         requestId,
         reqCtx: req.__reqCtx,
+        clientSignal: clientAc.signal,
       });
     }
   } catch (err) {
+    if (clientAc.signal.aborted) return;
     console.error("[proxy error]", err?.message || err);
-    res.status(500).json({
-      error: {
-        message: err?.message || "Internal proxy error",
-        type: "proxy_error",
-      },
-    });
+    if (!res.headersSent) {
+      res.status(500).json({
+        error: {
+          message: err?.message || "Internal proxy error",
+          type: "proxy_error",
+        },
+      });
+    }
+  } finally {
+    res.off("close", onClientClose);
   }
+}
+
+/**
+ * Fingerprint messages without serializing multimodal image payloads.
+ * Text parts contribute a short prefix; image parts contribute type + size only.
+ */
+function cheapMessageFingerprint(messages) {
+  const parts = [];
+  for (const m of messages || []) {
+    parts.push(m.role || "");
+    const c = m.content;
+    if (typeof c === "string") {
+      parts.push("s", String(c.length), c.slice(0, 256));
+    } else if (Array.isArray(c)) {
+      for (const block of c) {
+        if (!block || typeof block !== "object") {
+          parts.push("?");
+          continue;
+        }
+        if (block.type === "text" && typeof block.text === "string") {
+          parts.push("t", String(block.text.length), block.text.slice(0, 128));
+        } else if (block.type === "image_url") {
+          const url = block.image_url?.url;
+          parts.push("img", String(typeof url === "string" ? url.length : 0));
+        } else {
+          parts.push(block.type || "?");
+        }
+      }
+    } else if (c == null) {
+      parts.push("null");
+    } else {
+      parts.push("o", String(JSON.stringify(c).length));
+    }
+  }
+  return parts.join("\0");
 }
 
 // ─── CodeBuddy streaming: SSE parsing + field normalization + pipe to client
@@ -179,6 +237,7 @@ async function pipeCodeBuddyStream({
   startTime,
   requestId,
   reqCtx,
+  clientSignal,
 }) {
   res.setHeader("Content-Type", "text/event-stream");
   res.setHeader("Cache-Control", "no-cache, no-transform");
@@ -193,20 +252,33 @@ async function pipeCodeBuddyStream({
   let streamModel = upstreamBody.model;
   let sentDone = false;
   let lastDataTime = Date.now();
-  let aborted = false;
+  let clientAborted = false;
+  let timedOut = false;
 
-  // Debug aggregation state
+  // Full content aggregation only when debug dumps are on — otherwise we only
+  // track usage / model / finish_reason for the request log.
+  const debugAgg = ENABLE_DEBUG_DUMPS;
   let _fullContent = "";
   let _fullReasoning = "";
   let _toolCalls = [];
   let _finishReason = null;
 
-  res.on("close", () => {
-    if (res.writableEnded) return;
-    aborted = true;
+  const cancelReader = () => {
     try {
       reader.cancel();
     } catch {}
+  };
+
+  const onAbort = () => {
+    clientAborted = true;
+    cancelReader();
+  };
+  clientSignal?.addEventListener("abort", onAbort, { once: true });
+  // Also catch close that happens after headers (stream mid-flight).
+  res.on("close", () => {
+    if (res.writableEnded) return;
+    clientAborted = true;
+    cancelReader();
   });
 
   function writeDataEvent(dataStr) {
@@ -215,14 +287,56 @@ async function pipeCodeBuddyStream({
     res.write(line);
   }
 
+  /** Parse once → normalize → optional debug agg → stringify once. */
+  function handleDataPayload(dataStr) {
+    if (dataStr === "[DONE]") {
+      sentDone = true;
+      writeDataEvent("[DONE]");
+      return;
+    }
+    try {
+      const parsed = JSON.parse(dataStr);
+      normalizeSSEObject(parsed);
+
+      if (parsed.model) streamModel = parsed.model;
+      if (parsed.usage) streamUsage = parsed.usage;
+      const choice = parsed.choices?.[0];
+      if (choice?.finish_reason) _finishReason = choice.finish_reason;
+
+      if (debugAgg && choice) {
+        const delta = choice.delta || {};
+        if (delta.content) _fullContent += delta.content;
+        if (delta.reasoning_content) _fullReasoning += delta.reasoning_content;
+        if (delta.tool_calls) {
+          for (const tc of delta.tool_calls) {
+            const idx = tc.index ?? _toolCalls.length;
+            if (!_toolCalls[idx])
+              _toolCalls[idx] = {
+                id: "",
+                type: "function",
+                function: { name: "", arguments: "" },
+              };
+            if (tc.id) _toolCalls[idx].id = tc.id;
+            if (tc.function?.name && !_toolCalls[idx].function.name)
+              _toolCalls[idx].function.name = tc.function.name;
+            if (tc.function?.arguments)
+              _toolCalls[idx].function.arguments += tc.function.arguments;
+          }
+        }
+      }
+
+      writeDataEvent(JSON.stringify(parsed));
+    } catch {
+      writeDataEvent(dataStr);
+    }
+  }
+
   const STREAM_TIMEOUT = 120_000;
   const watchdog = setInterval(() => {
     if (Date.now() - lastDataTime > STREAM_TIMEOUT) {
       console.error(`[stream timeout] no data for ${STREAM_TIMEOUT}ms`);
-      aborted = true;
-      try {
-        reader.cancel();
-      } catch {}
+      timedOut = true;
+      cancelReader();
       clearInterval(watchdog);
     }
   }, 10_000);
@@ -248,47 +362,40 @@ async function pipeCodeBuddyStream({
           continue;
         }
 
-        const dataStr = dataMatch[1];
-        if (dataStr === "[DONE]") {
-          sentDone = true;
-          writeDataEvent("[DONE]");
-          continue;
-        }
-
-        // CodeBuddy-specific: strip empty vendor fields
-        writeDataEvent(normalizeSSEData(dataStr));
+        handleDataPayload(dataMatch[1]);
       }
-
-      // Aggregate for debug log
-      aggregateChunkForDebug(chunk);
     }
 
     if (pipeBuf.trim()) {
       const trimmed = pipeBuf.trim();
       const dataMatch = trimmed.match(/^data:\s?(.*)$/);
       if (dataMatch) {
-        const dataStr = dataMatch[1];
-        if (dataStr === "[DONE]") {
-          sentDone = true;
-          writeDataEvent("[DONE]");
-        } else {
-          writeDataEvent(normalizeSSEData(dataStr));
-        }
+        handleDataPayload(dataMatch[1]);
       } else {
         res.write(pipeBuf);
       }
     }
   } catch (e) {
-    console.error("[stream pipe error]", e.message);
-    try {
-      const errChunk = { error: { message: e.message, type: "stream_error" } };
-      res.write(`data: ${JSON.stringify(errChunk)}\n\n`);
-    } catch {}
+    if (!timedOut && !clientAborted) {
+      console.error("[stream pipe error]", e.message);
+      try {
+        const errChunk = { error: { message: e.message, type: "stream_error" } };
+        res.write(`data: ${JSON.stringify(errChunk)}\n\n`);
+      } catch {}
+    }
   } finally {
     clearInterval(watchdog);
+    clientSignal?.removeEventListener("abort", onAbort);
   }
 
-  if (!sentDone && !aborted) {
+  if (timedOut) {
+    try {
+      const errChunk = {
+        error: { message: "Stream timeout", type: "stream_error" },
+      };
+      res.write(`data: ${JSON.stringify(errChunk)}\n\n`);
+    } catch {}
+  } else if (!sentDone && !clientAborted) {
     writeDataEvent("[DONE]");
   }
   res.end();
@@ -304,48 +411,6 @@ async function pipeCodeBuddyStream({
     pipeLogLines,
   );
   logRequest({ model: streamModel, startTime, usage: streamUsage, ctx: reqCtx });
-
-  function aggregateChunkForDebug(chunk) {
-    const lines = chunk.split("\n");
-    for (const sl of lines) {
-      const t = sl.trim();
-      const dataMatch = t.match(/^data:\s?(.*)$/);
-      if (!dataMatch) continue;
-      const d = dataMatch[1];
-      if (d === "[DONE]") continue;
-      try {
-        const p = JSON.parse(d);
-        if (p.model) streamModel = p.model;
-        if (p.usage) streamUsage = p.usage;
-        const choice = p.choices?.[0];
-        if (choice) {
-          const delta = choice.delta || {};
-          if (choice.finish_reason) _finishReason = choice.finish_reason;
-          if (delta.content) _fullContent += delta.content;
-          if (delta.reasoning_content)
-            _fullReasoning += delta.reasoning_content;
-          if (delta.tool_calls) {
-            for (const tc of delta.tool_calls) {
-              const idx = tc.index ?? _toolCalls.length;
-              if (!_toolCalls[idx])
-                _toolCalls[idx] = {
-                  id: "",
-                  type: "function",
-                  function: { name: "", arguments: "" },
-                };
-              if (tc.id) _toolCalls[idx].id = tc.id;
-              if (tc.function?.name && !_toolCalls[idx].function.name)
-                _toolCalls[idx].function.name = tc.function.name;
-              if (tc.function?.arguments)
-                _toolCalls[idx].function.arguments += tc.function.arguments;
-            }
-          }
-        }
-      } catch {
-        /* skip */
-      }
-    }
-  }
 }
 
 // ─── CodeBuddy non-streaming: aggregate SSE → single JSON response ─────
@@ -356,6 +421,7 @@ async function aggregateCodeBuddyNonStream({
   startTime,
   requestId,
   reqCtx,
+  clientSignal,
 }) {
   const reader = upstream.body.getReader();
   const agg = aggregateSSEChunks();
@@ -364,10 +430,14 @@ async function aggregateCodeBuddyNonStream({
   await readSSEStream(reader, {
     onChunk: (parsed) => agg.handleChunk(parsed),
     onError: (err) => { streamError = err; },
+    signal: clientSignal,
   });
 
-  // Stream errored (timeout or other failure) — propagate to client
+  // Stream errored (timeout, disconnect, or other failure) — propagate to client
   if (streamError) {
+    if (clientSignal?.aborted || streamError.message === "Client disconnected") {
+      return;
+    }
     console.error("[non-stream error]", streamError.message);
     return res.status(500).json({
       error: { message: streamError.message, type: "stream_error" },
@@ -417,42 +487,6 @@ async function aggregateCodeBuddyNonStream({
   logRequest({ model, startTime, usage, ctx: reqCtx });
 }
 
-// ─── Tool parameter schema sanitizer ────────────────────────────────────
-// CodeBuddy's Go JSON Schema parser rejects `anyOf`, `const` and `$schema`.
-// Strip them before sending to upstream.
-
-function sanitizeSchema(schema) {
-  if (!schema || typeof schema !== "object") return;
-
-  delete schema.$schema;
-
-  // Flatten anyOf with single entry: { anyOf: [{ type: "string", enum: [...] }, { ... }] }
-  // → pick the first entry and move its fields up.
-  if (Array.isArray(schema.anyOf) && schema.anyOf.length > 0) {
-    const first = schema.anyOf[0];
-    delete schema.anyOf;
-    for (const key of Object.keys(first)) {
-      if (schema[key] == null) schema[key] = first[key];
-    }
-  }
-
-  // Delete const (not supported)
-  delete schema.const;
-
-  // Recurse into properties
-  if (schema.properties) {
-    for (const v of Object.values(schema.properties)) sanitizeSchema(v);
-  }
-
-  // Recurse into items (arrays)
-  if (schema.items) sanitizeSchema(schema.items);
-
-  // Recurse into additionalProperties
-  if (schema.additionalProperties && typeof schema.additionalProperties === "object") {
-    sanitizeSchema(schema.additionalProperties);
-  }
-}
-
 // ─── WebSearch interception ─────────────────────────────────────────────
 // When Claude Code sends a standalone web_search request (single tool,
 // user message starts with "Perform a web search"), intercept it and
@@ -481,21 +515,21 @@ async function interceptWebSearch(body) {
 
 async function doWebSearch(query) {
   try {
-    const resp = await fetch(
-      `${process.env.CODEBUDDY_BASE_URL || "https://copilot.tencent.com"}${WEB_SEARCH_API_PATH}`,
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "Authorization": `Bearer ${process.env.CODEBUDDY_API_KEY}`,
-          "X-User-Id": `anonymous_${(process.env.CODEBUDDY_API_KEY || "").slice(-8)}`,
-          "X-IDE-Type": "CLI",
-          "X-Product": "SaaS",
-          "Accept": "application/json",
-        },
-        body: JSON.stringify({ query }),
+    const baseURL = config.baseURL;
+    const apiKey = config.apiKey;
+    const resp = await fetch(`${baseURL}${WEB_SEARCH_API_PATH}`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${apiKey}`,
+        "X-User-Id": `anonymous_${(apiKey || "").slice(-8)}`,
+        "X-IDE-Type": "CLI",
+        "X-Product": "SaaS",
+        Accept: "application/json",
       },
-    );
+      body: JSON.stringify({ query }),
+      signal: AbortSignal.timeout(30_000),
+    });
 
     if (!resp.ok) {
       console.error(`[websearch] API returned ${resp.status}`);

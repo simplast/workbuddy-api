@@ -63,7 +63,7 @@ function hexId(len = 32) {
  * exactly the prefix the upstream cache needs to match. If a client sends
  * no system message the first user message alone carries the identity.
  */
-function deriveConversationId(body) {
+export function deriveConversationId(body) {
   const PREFIX_SEED = crypto
     .createHash("sha256")
     .update("workbuddy-api:conversation-v1")

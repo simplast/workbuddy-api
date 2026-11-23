@@ -4,6 +4,7 @@
  * and console output that was previously duplicated across route handlers.
  */
 import fs from "node:fs";
+import fsp from "node:fs/promises";
 import path from "node:path";
 import { cleanupDebugDir } from "./debug-cleanup.js";
 
@@ -17,6 +18,11 @@ export const ENABLE_DEBUG_DUMPS = process.env.ENABLE_DEBUG_DUMPS === "1";
 
 function ensureDirs() {
   if (!fs.existsSync(DEBUG_DIR)) fs.mkdirSync(DEBUG_DIR, { recursive: true });
+}
+
+/** Fire-and-forget async write — keep the request path off the sync disk. */
+function writeFileAsync(filePath, content) {
+  fsp.writeFile(filePath, content).catch(() => {});
 }
 
 /**
@@ -49,11 +55,11 @@ export function dumpRequest(prefix, requestId, upstreamBody) {
       null,
       2,
     );
-    fs.writeFileSync(path.join(DEBUG_DIR, filename), content);
+    writeFileAsync(path.join(DEBUG_DIR, filename), content);
 
     // Write last-request file
     const lastFile = "last-request.json";
-    fs.writeFileSync(path.join(LOG_DIR, lastFile), content);
+    writeFileAsync(path.join(LOG_DIR, lastFile), content);
 
     // Console summary
     const msgs = upstreamBody.messages || [];
@@ -121,10 +127,10 @@ export function dumpResponse(prefix, requestId, debugResp) {
       null,
       2,
     );
-    fs.writeFileSync(path.join(DEBUG_DIR, filename), content);
+    writeFileAsync(path.join(DEBUG_DIR, filename), content);
 
     const lastFile = "last-response.json";
-    fs.writeFileSync(path.join(LOG_DIR, lastFile), content);
+    writeFileAsync(path.join(LOG_DIR, lastFile), content);
   } catch {
     /* ignore */
   }

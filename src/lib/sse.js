@@ -3,37 +3,44 @@
  */
 
 /**
- * Normalize OpenAI SSE data by stripping empty vendor fields.
+ * Normalize an already-parsed OpenAI SSE chunk by stripping empty vendor fields.
+ * Mutates `obj` in place and returns it.
  *
  * CodeBuddy upstream emits several empty vendor fields. ccswitch turns
  * `reasoning_content: ""` into empty Anthropic thinking blocks, which can
  * truncate Claude Code's visible response. Strip only empty/null extras and
  * preserve real OpenAI fields and finish_reason values.
  */
+export function normalizeSSEObject(obj) {
+  const choice = obj.choices?.[0];
+  if (choice) {
+    const delta = choice.delta || {};
+
+    if (delta.reasoning_content === "") delete delta.reasoning_content;
+    if (delta.content === "") delete delta.content;
+    if (
+      delta.function_call == null ||
+      (delta.function_call.name === "" &&
+        delta.function_call.arguments === "")
+    ) {
+      delete delta.function_call;
+    }
+    if (delta.refusal === "") delete delta.refusal;
+    if (delta.extra_fields == null) delete delta.extra_fields;
+    if (Array.isArray(delta.tool_calls) && delta.tool_calls.length === 0)
+      delete delta.tool_calls;
+
+    if (choice.finish_reason === "") choice.finish_reason = null;
+  }
+  return obj;
+}
+
+/**
+ * Normalize OpenAI SSE data by stripping empty vendor fields.
+ */
 export function normalizeSSEData(dataStr) {
   try {
-    const obj = JSON.parse(dataStr);
-    const choice = obj.choices?.[0];
-    if (choice) {
-      const delta = choice.delta || {};
-
-      if (delta.reasoning_content === "") delete delta.reasoning_content;
-      if (delta.content === "") delete delta.content;
-      if (
-        delta.function_call == null ||
-        (delta.function_call.name === "" &&
-          delta.function_call.arguments === "")
-      ) {
-        delete delta.function_call;
-      }
-      if (delta.refusal === "") delete delta.refusal;
-      if (delta.extra_fields == null) delete delta.extra_fields;
-      if (Array.isArray(delta.tool_calls) && delta.tool_calls.length === 0)
-        delete delta.tool_calls;
-
-      if (choice.finish_reason === "") choice.finish_reason = null;
-    }
-    return JSON.stringify(obj);
+    return JSON.stringify(normalizeSSEObject(JSON.parse(dataStr)));
   } catch {
     /* not JSON, pass through */
   }
@@ -43,23 +50,43 @@ export function normalizeSSEData(dataStr) {
 /**
  * Read SSE stream and parse chunks, calling callbacks for each event.
  * Handles watchdog timeout and cleanup.
+ *
+ * @param {ReadableStreamDefaultReader} reader
+ * @param {{
+ *   onChunk?: (parsed: object) => void,
+ *   onDone?: () => void,
+ *   onError?: (err: Error) => void,
+ *   timeoutMs?: number,
+ *   signal?: AbortSignal,
+ * }} opts
  */
 export async function readSSEStream(
   reader,
-  { onChunk, onDone, onError, timeoutMs = 120_000 },
+  { onChunk, onDone, onError, timeoutMs = 120_000, signal } = {},
 ) {
   const decoder = new TextDecoder();
   let buffer = "";
   let lastDataTime = Date.now();
   let timedOut = false;
+  let clientAborted = false;
+
+  const cancelReader = () => {
+    try {
+      reader.cancel();
+    } catch {}
+  };
+
+  const onAbort = () => {
+    clientAborted = true;
+    cancelReader();
+  };
+  signal?.addEventListener("abort", onAbort, { once: true });
 
   const watchdog = setInterval(() => {
     if (Date.now() - lastDataTime > timeoutMs) {
       console.error(`[stream timeout] no data for ${timeoutMs}ms`);
       timedOut = true;
-      try {
-        reader.cancel();
-      } catch {}
+      cancelReader();
       clearInterval(watchdog);
     }
   }, 10_000);
@@ -92,13 +119,15 @@ export async function readSSEStream(
       }
     }
     if (timedOut) onError?.(new Error("Stream timeout"));
+    else if (clientAborted) onError?.(new Error("Client disconnected"));
   } catch (e) {
-    // reader.cancel() from the watchdog surfaces here as an AbortError.
-    // Report the timeout once; suppress the duplicate cancel-induced rejection.
-    if (!timedOut) onError?.(e);
-    else onError?.(new Error("Stream timeout"));
+    // reader.cancel() from the watchdog / client abort surfaces here.
+    if (timedOut) onError?.(new Error("Stream timeout"));
+    else if (clientAborted) onError?.(new Error("Client disconnected"));
+    else onError?.(e);
   } finally {
     clearInterval(watchdog);
+    signal?.removeEventListener("abort", onAbort);
   }
 }
 

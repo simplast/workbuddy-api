@@ -201,7 +201,7 @@ DeepSeek 模型配置中的 effort 映射：
 
 | 组件 | 文件 | 说明 |
 |------|------|------|
-| Thinking 参数注入 | `src/routes/openai.js` | `injectThinkingParams()` |
+| Thinking 参数透传 | `src/routes/openai.js` | 不注入默认 `reasoning_effort`，原样转发 |
 | CodeBuddy provider | `src/providers/codebuddy.js` | CLI 指纹头、/v2 端点 |
 | SSE 空字段清洗 | `src/lib/sse.js` | `normalizeSSEData()` — 过滤空 reasoning_content |
 

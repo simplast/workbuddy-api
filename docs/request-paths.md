@@ -23,7 +23,7 @@
         │   }
         │
         ├── tool_choice 非字符串 → 强制 "auto"
-        ├── tools 中的 JSON Schema 清洗（删除 anyOf/const/$schema）
+        ├── tools 中的 JSON Schema 清洗（anyOf/oneOf/allOf/const/$schema/$ref）
         │
         ├── if (upstreamBody.messages)
         │     ├── normalizeOpenAIMessages(messages)      ← 修正非标准格式 +
@@ -31,7 +31,7 @@
         │     ├── replaceSystemPrompt(messages)          ← 替换/插入 system
         │     └── messages = filterContentMessages(messages)  ← 过滤敏感内容
         │
-        ├── 注入 thinking 参数（reasoning_effort，按模型前缀）
+        ├── thinking / reasoning_effort 原样透传（不注入默认值）
         │
         ├── web_search 单工具请求拦截 → 直接调 CodeBuddy search API
         │
@@ -67,13 +67,14 @@ upstream SSE stream
         │                            ├─ 删除 extra_fields: null
         │                            └─ finish_reason: "" → null
         │
-        ├── 120 秒看门狗超时
-        ├── 客户端断开 → reader.cancel()
+        ├── 120 秒看门狗超时 → 向客户端写 SSE error 后结束
+        ├── 客户端断开 → AbortSignal + reader.cancel()
         │
         ├── 流结束但 [DONE] 未发送且未中断 → 补发 [DONE]
         │
-        └── 调试聚合：fullContent / fullReasoning / toolCalls 等
-              仅用于日志，不影响响应
+        └── 调试聚合（仅 ENABLE_DEBUG_DUMPS=1）：
+              fullContent / fullReasoning / toolCalls
+              默认只提取 usage / model / finish_reason 供请求日志
 ```
 
 ## 响应流（非流式 — 客户端 `stream:false`）
