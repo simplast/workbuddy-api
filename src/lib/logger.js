@@ -9,8 +9,11 @@ const MAX_LOG_SIZE = 10 * 1024 * 1024; // 10MB
 
 if (!fs.existsSync(LOG_DIR)) fs.mkdirSync(LOG_DIR, { recursive: true });
 
-// 程序运行以来累计金额
+// 程序运行以来累计金额（CodeBuddy 的 credit）
 let totalCredit = 0;
+// Loomy 用的是「积分」（usage.points_consumed），和 credit 不是同一单位，
+// 因此单独累计、单独一列，绝不加进 Σ¥。
+let totalPoints = 0;
 
 // Serialize disk writes so rotation + append stay ordered without blocking
 // the event loop on the request path.
@@ -140,6 +143,10 @@ export function logRequest({ model, startTime, usage, ctx }) {
       usage.completion_tokens_details?.reasoning_tokens ??
       0;
     const credit = usage.credit;
+    // Loomy (讯飞) 的计费口径：本次消耗的账号积分，来自网关的 usage.points_consumed。
+    const points =
+      usage.points_consumed ??
+      (typeof usage.points === "number" ? usage.points : null);
 
     // Every slot is emitted unconditionally. Δ and M used to be skipped
     // when the upstream reported no cache counters, which shifted T/¥/Σ¥
@@ -156,6 +163,15 @@ export function logRequest({ model, startTime, usage, ctx }) {
       parts.push(`\x1b[31m${cell(`¥${credit}`, COL.credit)}\x1b[0m`);
       parts.push(
         `\x1b[1;31m${cell(`Σ¥${totalCredit.toFixed(2)}`, COL.total)}\x1b[0m`,
+      );
+    } else if (points != null) {
+      // Same two slots so the table keeps its alignment; ◈ marks the points
+      // unit, which keeps the running total from being read as money.
+      const pointsNum = Number(points);
+      if (!Number.isNaN(pointsNum)) totalPoints += pointsNum;
+      parts.push(`\x1b[35m${cell(`◈${points}`, COL.credit)}\x1b[0m`);
+      parts.push(
+        `\x1b[1;35m${cell(`Σ◈${Number(totalPoints.toFixed(2))}`, COL.total)}\x1b[0m`,
       );
     }
 
@@ -178,7 +194,11 @@ export function logRequest({ model, startTime, usage, ctx }) {
       ...(ctx?.sysHash ? { system_hash: ctx.sysHash } : {}),
       ...(ctx?.bodyHash ? { body_hash: ctx.bodyHash } : {}),
       ...(ctx?.msgCount != null ? { message_count: ctx.msgCount } : {}),
+      // Which upstream served this request — the model id alone cannot tell a
+      // CodeBuddy model from a Loomy one (`glm-5.3-flash` vs `GLM-5.3-Flash`).
+      provider: ctx?.provider ?? null,
       credit: credit ?? null,
+      ...(points != null ? { points_consumed: points } : {}),
       total_tokens: usage.total_tokens ?? inp + out,
     };
     enqueueLogWrite(JSON.stringify(record) + "\n");

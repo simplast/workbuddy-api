@@ -22,8 +22,14 @@ import { logDiag } from "./logger.js";
  *   See the note on `normalizeReasoningField` below.
  * - user: content CAN be string or array (multimodal).  Left as-is.
  * - tool / system: left as-is.
+ *
+ * @param {object[]} messages
+ * @param {{ keepReasoningContent?: boolean }} [options] - pass
+ *   `keepReasoningContent: true` for upstreams that speak plain OpenAI (Loomy):
+ *   the rename below is a CodeBuddy-only quirk, and dropping the field there
+ *   would erase the model's own previous reasoning.
  */
-export function normalizeOpenAIMessages(messages) {
+export function normalizeOpenAIMessages(messages, { keepReasoningContent = false } = {}) {
   if (!Array.isArray(messages)) return messages;
 
   let fixed = 0;
@@ -61,6 +67,7 @@ export function normalizeOpenAIMessages(messages) {
       }
     }
 
+    if (keepReasoningContent) continue;
     const reasoning = normalizeReasoningField(msg);
     if (reasoning === "renamed") reasoningRenamed++;
     else if (reasoning === "dropped") reasoningDropped++;

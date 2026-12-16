@@ -7,8 +7,14 @@
  */
 import { providerRegistry } from "../config.js";
 
-/** How long to wait for upstream response headers before aborting. */
-const CONNECT_TIMEOUT_MS = 60_000;
+/** Default budget for upstream response headers.
+ *
+ * Per-provider overrides live on the provider (`connectTimeoutMs()`): CodeBuddy
+ * answers in seconds, Loomy's gateway is a queue that has been measured at
+ * 70–120s+ when busy — one budget for both would either fail Loomy far too
+ * early or hide a dead CodeBuddy for minutes.
+ */
+const CONNECT_TIMEOUT_MS = Number(process.env.UPSTREAM_CONNECT_TIMEOUT_MS || 60_000);
 
 /** AbortSignal.any polyfill for Node 18. */
 function anySignal(signals) {
@@ -50,30 +56,47 @@ export async function fetchUpstream(body, { signal } = {}) {
 
   // Connect timeout covers DNS + TLS + waiting for response headers only.
   // Once headers arrive we clear it so long SSE bodies are not aborted.
+  const connectBudget = Math.max(
+    1_000,
+    Number(provider.connectTimeoutMs?.() ?? CONNECT_TIMEOUT_MS) || CONNECT_TIMEOUT_MS,
+  );
   const connectAc = new AbortController();
-  const timer = setTimeout(() => connectAc.abort(), CONNECT_TIMEOUT_MS);
+  const timer = setTimeout(() => connectAc.abort(), connectBudget);
   const fetchSignal = signal
     ? anySignal([connectAc.signal, signal])
     : connectAc.signal;
 
   let response;
   try {
+    // `await` also accepts the sync base-class headers: providers that mint a
+    // credential (Loomy) need this hook to be async.
+    const headers = await provider.buildHeaders(finalBody);
     response = await fetch(provider.resolveURL(), {
       method: "POST",
-      headers: provider.buildHeaders(finalBody),
+      headers,
       body: JSON.stringify(finalBody),
       signal: fetchSignal,
     });
   } catch (err) {
     if (connectAc.signal.aborted && !signal?.aborted) {
-      throw new Error(`Upstream connect timeout (${CONNECT_TIMEOUT_MS}ms)`);
+      // Say *which* upstream went quiet: with two providers a bare "connect
+      // timeout" leaves the reader guessing whether it was CodeBuddy or Loomy.
+      throw new Error(
+        `Upstream connect timeout (${connectBudget}ms) — ${provider.name} ` +
+          `(${upstreamHost(provider)}) sent no response headers yet; it may be ` +
+          `queueing, rate-limited, or down. Loomy's gateway can take 70–120s when ` +
+          `busy: retry, or raise ${
+            provider.name === "loomy" ? "LOOMY_CONNECT_TIMEOUT_MS" : "UPSTREAM_CONNECT_TIMEOUT_MS"
+          }.`,
+      );
     }
     throw err;
   } finally {
     clearTimeout(timer);
   }
 
-  // Provider-defined post-response hooks (rate-limit feedback, circuit breaker, ...)
+  // Provider-defined post-response hooks (rate-limit feedback, circuit breaker,
+  // credential invalidation on 401, ...)
   if (response.status === 429) {
     provider.on429();
   } else if (response.ok) {
@@ -90,4 +113,13 @@ export async function fetchUpstream(body, { signal } = {}) {
  */
 export function upstreamURLFor(model) {
   return providerFor(model).resolveURL();
+}
+
+/** Host of a provider's upstream, for error messages (never the full path/query). */
+function upstreamHost(provider) {
+  try {
+    return new URL(provider.resolveURL()).host;
+  } catch {
+    return provider.baseURL || "upstream";
+  }
 }

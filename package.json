@@ -9,7 +9,8 @@
     "start": "node --max-old-space-size=256 src/index.js",
     "test": "node --test test/*.test.js",
     "sync-models": "node scripts/sync-builtin-models.js",
-    "check-models": "node scripts/sync-builtin-models.js --check"
+    "check-models": "node scripts/sync-builtin-models.js --check",
+    "loomy:session": "node scripts/loomy-session.js"
   },
   "keywords": [
     "openai",

@@ -35,25 +35,67 @@ const PI_THINKING_LEVELS = [
 ];
 
 // 健康检查
-app.get("/health", (_req, res) => {
+app.get("/health", async (_req, res) => {
+  const providerStatus = await Promise.all(
+    config.providers.list().map(async (p) => {
+      if (typeof p.describe !== "function") return { name: p.name, baseURL: p.baseURL };
+      // Token catalogs are already cached by the provider; this never blocks.
+      return p.describe();
+    }),
+  );
   res.json({
     status: "ok",
     defaultProvider: config.providers.defaultProviderName,
     upstream: upstreamURLFor(config.defaultModel),
     defaultModel: config.defaultModel,
+    providers: providerStatus,
   });
 });
 
+/**
+ * Full model list: the CodeBuddy catalog plus whatever each provider serves.
+ * `getModels()` returns its cached array, so it is copied before merging.
+ *
+ * Secondary providers are listed under a qualified id (`loomy/GLM-5.3-Flash`).
+ * Their raw upstream ids still route here (see ProviderRegistry), but the
+ * qualified form removes every ambiguity with a CodeBuddy alias of the same
+ * name — e.g. CodeBuddy's `glm-5.3-flash` vs Loomy's `GLM-5.3-Flash`.
+ */
+async function allModels() {
+  // The CodeBuddy catalog is only advertised when that provider is registered:
+  // a Loomy-only deployment must not list models it cannot serve.
+  const hasCodeBuddy = config.providers.list().some((p) => p.name === "codebuddy");
+  const models = hasCodeBuddy ? [...getModels()] : [];
+  for (const provider of config.providers.list()) {
+    if (typeof provider.listModels !== "function") continue;
+    try {
+      const own = await provider.listModels();
+      for (const m of own) {
+        models.push({
+          ...m,
+          provider: provider.name,
+          upstreamId: m.id,
+          listedId: `${provider.name}/${m.id}`,
+        });
+      }
+    } catch (err) {
+      console.error(`[models] ${provider.name}: ${err.message}`);
+    }
+  }
+  return models.map((m) => (m.listedId ? m : { ...m, upstreamId: m.id, listedId: m.id }));
+}
+
 // 列出可用模型
-app.get("/v1/models", (_req, res) => {
-  const models = getModels();
+app.get("/v1/models", async (_req, res) => {
+  const models = await allModels();
   res.json({
     object: "list",
     data: models.map((m) => ({
-      id: m.id,
+      id: m.listedId,
       object: "model",
       created: Date.now(),
-      owned_by: "codebuddy",
+      owned_by: m.provider || "codebuddy",
+      ...(m.provider ? { upstream_id: m.upstreamId } : {}),
       name: m.name,
       credits: m.credits,
       description: m.description,
@@ -74,8 +116,8 @@ app.get("/v1/models", (_req, res) => {
 // 供下游 Agent CLI（如 Pi）直接使用的模型目录片段。
 // 把上游的档位口径原样映射成 Pi 的 thinkingLevelMap，避免两边各写一份导致漂移。
 // 用法：pi models.json 里 providers.<name>.models 填这段，或 ?provider=name 取整份配置。
-app.get("/v1/models/pi-catalog", (req, res) => {
-  const models = getModels();
+app.get("/v1/models/pi-catalog", async (req, res) => {
+  const models = await allModels();
   const baseURL = `${req.protocol}://${req.get("host")}/v1`;
   const entries = models.map((m) => {
     // Pi 档位 → 上游档位值。上游未声明 supportedEfforts 时只保留开关（不写 map）。
@@ -97,7 +139,7 @@ app.get("/v1/models/pi-catalog", (req, res) => {
       : undefined;
 
     return {
-      id: m.id,
+      id: m.listedId,
       name: m.name || m.id,
       reasoning: !!m.supportsReasoning,
       ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
@@ -126,6 +168,41 @@ app.get("/v1/models/pi-catalog", (req, res) => {
   }
 
   res.json(entries);
+});
+
+// Loomy 积分快照（只读）：余额 + 今日消耗 + 最近流水。
+// 上游 /points/records 是一次真实后端查询，所以默认缓存 30 秒（LOOMY_CREDIT_TTL_MS）；
+// 加 ?refresh=1 立即刷新，?limit=N 指定流水条数（1..100）。
+//
+// 只读、免鉴权，和 /health 一样只在本机可用；输出里没有 cookie、没有 Core session。
+app.get("/v1/loomy/credit", async (req, res) => {
+  const loomy = config.loomy;
+  if (!loomy) {
+    return res.status(404).json({
+      error: {
+        type: "not_configured",
+        message:
+          "Loomy provider is not configured. Run `node scripts/loomy-session.js`, then restart the proxy.",
+      },
+    });
+  }
+
+  const refresh = ["1", "true", "yes"].includes(String(req.query.refresh || "").toLowerCase());
+  try {
+    const credit = await loomy.getCredit({ refresh, limit: req.query.limit });
+    res.json(credit);
+  } catch (err) {
+    const status = Number(err?.status) >= 400 ? Number(err.status) : 502;
+    console.error(`[loomy/credit] ${status}: ${err?.message || err}`);
+    res.status(status).json({
+      error: {
+        type: "loomy_credit_error",
+        message: err?.message || "Loomy credit query failed",
+        provider: "loomy",
+        ...(err?.code ? { upstream_code: String(err.code) } : {}),
+      },
+    });
+  }
 });
 
 // OpenAI-compatible chat completions
@@ -215,8 +292,14 @@ function startServer() {
 
     console.log(`
   Providers: ${providers} (default: ${config.providers.defaultProviderName})
-  Default:   ${config.defaultModel}
-  `);
+  Default:   ${config.defaultModel}`);
+
+    if (config.loomy) {
+      console.log(`  Loomy:     ${config.loomy.baseURL} (credential: website cookie → Core session)`);
+    } else {
+      console.log("  Loomy:     off — run `node scripts/loomy-session.js` to enable 讯飞 Loomy");
+    }
+    console.log("");
   });
 }
 

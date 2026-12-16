@@ -44,6 +44,14 @@ export class Provider {
     return `${this.baseURL}/v1/chat/completions`;
   }
 
+  /**
+   * How long to wait for response headers, in ms. Override when an upstream
+   * queues (Loomy) instead of answering in seconds (CodeBuddy).
+   */
+  connectTimeoutMs() {
+    return Number(process.env.UPSTREAM_CONNECT_TIMEOUT_MS || 60_000);
+  }
+
   /** Default headers: Authorization + Content-Type. Override to add custom headers. */
   buildHeaders(/* body */) {
     return {

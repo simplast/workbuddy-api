@@ -8,3 +8,5 @@ system-prompt.txt
 codebuddy-system-prompt.txt
 feishu-auth-qr.png
 skills-lock.json
+loomy-session.json
+*.session.json

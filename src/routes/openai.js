@@ -1,6 +1,7 @@
 import { config } from "../config.js";
 import crypto from "node:crypto";
 import { fetchUpstream, providerFor } from "../lib/upstream.js";
+import { parseUpstreamError } from "../lib/upstream-error.js";
 import { logRequest } from "../lib/logger.js";
 import { replaceSystemPrompt, filterContentMessages } from "../lib/prompt.js";
 import { normalizeOpenAIMessages } from "../lib/normalize.js";
@@ -51,6 +52,12 @@ async function handleCodeBuddyRequest({
   startTime,
   requestId,
 }) {
+  // Which upstream serves this model decides how much adaptation is applied.
+  // CodeBuddy needs the full CLI-compat stack; Loomy (native OpenAI gateway)
+  // needs almost none — stripping fields there would only lose fidelity.
+  const provider = providerFor(reqModel);
+  const isCodeBuddy = provider?.name === "codebuddy";
+
   // CodeBuddy backend is streaming-only; force stream + usage reporting
   // on the upstream request regardless of what the client asked for.
   const upstreamBody = {
@@ -60,31 +67,39 @@ async function handleCodeBuddyRequest({
     stream_options: { include_usage: true },
   };
 
-  // CodeBuddy backend (Go) only accepts tool_choice as a plain string
-  // ("auto"/"none"/"required"). Force "auto" for any non-string value.
-  if (upstreamBody.tool_choice != null && typeof upstreamBody.tool_choice !== "string") {
-    upstreamBody.tool_choice = "auto";
-  }
+  if (isCodeBuddy) {
+    // CodeBuddy backend (Go) only accepts tool_choice as a plain string
+    // ("auto"/"none"/"required"). Force "auto" for any non-string value.
+    if (upstreamBody.tool_choice != null && typeof upstreamBody.tool_choice !== "string") {
+      upstreamBody.tool_choice = "auto";
+    }
 
-  // CodeBuddy's Go JSON Schema parser doesn't support `anyOf`, `const`,
-  // or `$schema` in tool function parameters. Strip these out.
-  // Also reject empty parameters objects — fill with a minimal schema.
-  if (upstreamBody.tools) {
-    for (const tool of upstreamBody.tools) {
-      if (tool?.function?.parameters) {
-        sanitizeSchema(tool.function.parameters);
-        if (!tool.function.parameters.properties && !tool.function.parameters.type) {
-          tool.function.parameters = { type: "object", properties: {} };
+    // CodeBuddy's Go JSON Schema parser doesn't support `anyOf`, `const`,
+    // or `$schema` in tool function parameters. Strip these out.
+    // Also reject empty parameters objects — fill with a minimal schema.
+    if (upstreamBody.tools) {
+      for (const tool of upstreamBody.tools) {
+        if (tool?.function?.parameters) {
+          sanitizeSchema(tool.function.parameters);
+          if (!tool.function.parameters.properties && !tool.function.parameters.type) {
+            tool.function.parameters = { type: "object", properties: {} };
+          }
         }
       }
     }
   }
 
-  // CodeBuddy-specific message pre-processing
+  // Message pre-processing: the generic part (assistant content array → string,
+  // tool_call arguments object → JSON string) applies to every upstream; the
+  // prompt rewrite / content filter / reasoning-field rename are CodeBuddy-only.
   if (upstreamBody.messages) {
-    normalizeOpenAIMessages(upstreamBody.messages);
-    replaceSystemPrompt(upstreamBody.messages);
-    upstreamBody.messages = filterContentMessages(upstreamBody.messages);
+    normalizeOpenAIMessages(upstreamBody.messages, {
+      keepReasoningContent: !isCodeBuddy,
+    });
+    if (isCodeBuddy) {
+      replaceSystemPrompt(upstreamBody.messages);
+      upstreamBody.messages = filterContentMessages(upstreamBody.messages);
+    }
   }
 
   // Thinking params are passed through untouched.
@@ -96,16 +111,19 @@ async function handleCodeBuddyRequest({
 
   // Intercept standalone web_search: call CodeBuddy's search API directly
   // instead of routing to the LLM. Claude Code sends these as single-tool
-  // requests and expects real search results back.
-  const webSearchResult = await interceptWebSearch(upstreamBody);
-  if (webSearchResult) {
-    const model = upstreamBody.model;
-    return res.json(makeFakeChatCompletion({
-      id: "search-" + requestId,
-      model,
-      body: upstreamBody,
-      content: webSearchResult,
-    }));
+  // requests and expects real search results back. The search endpoint belongs
+  // to CodeBuddy, so other upstreams must not borrow it.
+  if (isCodeBuddy) {
+    const webSearchResult = await interceptWebSearch(upstreamBody);
+    if (webSearchResult) {
+      const model = upstreamBody.model;
+      return res.json(makeFakeChatCompletion({
+        id: "search-" + requestId,
+        model,
+        body: upstreamBody,
+        content: webSearchResult,
+      }));
+    }
   }
 
   dumpRequest("openai-codebuddy", requestId, upstreamBody);
@@ -116,6 +134,9 @@ async function handleCodeBuddyRequest({
   // a stable prefix (same sysHash) and landed in the same cache bucket
   // (same convId) — separating "our routing is unstable" from "upstream
   // cache is flaky".
+  // `provider` is set before the try so a diagnostics failure still leaves the
+  // provider name in the request log (it decides which accounting unit applies).
+  req.__reqCtx = { provider: provider?.name };
   try {
     const sys = upstreamBody.messages?.filter((m) => m.role === "system" || m.role === "developer") || [];
     // System prompts are text — safe to hash directly. Skip full JSON.stringify
@@ -133,11 +154,10 @@ async function handleCodeBuddyRequest({
       .slice(0, 12);
     // Same derivation the provider uses for X-Conversation-ID, so the log
     // shows exactly which upstream cache bucket the request landed in.
-    const provider = providerFor(upstreamBody.model || "");
     const convId = typeof provider?.getConversationId === "function"
       ? provider.getConversationId(upstreamBody)
       : undefined;
-    req.__reqCtx = { convId, sysHash, bodyHash, msgCount };
+    Object.assign(req.__reqCtx, { convId, sysHash, bodyHash, msgCount });
   } catch { /* diagnostics only */ }
 
   // Abort upstream fetch + body when the client disconnects.
@@ -151,10 +171,23 @@ async function handleCodeBuddyRequest({
     const upstream = await fetchUpstream(upstreamBody, { signal: clientAc.signal });
     if (!upstream.ok) {
       const errText = await upstream.text();
-      console.error(`[upstream ${upstream.status}]`, errText);
-      return res
-        .status(upstream.status)
-        .json({ error: { message: `Upstream error (${upstream.status})`, type: "upstream_error" } });
+      console.error(`[upstream ${upstream.status}] ${provider?.name || "?"}:`, errText);
+      // Pass the upstream's own words through: a mute "Upstream error (503)"
+      // makes an provider outage indistinguishable from a proxy bug, and the
+      // real message ("该模型服务暂时不可用，请切换其他模型试试") is exactly the
+      // actionable one.
+      const detail = parseUpstreamError(errText);
+      return res.status(upstream.status).json({
+        error: {
+          message: detail
+            ? `Upstream error (${upstream.status}): ${detail.message}`
+            : `Upstream error (${upstream.status})`,
+          type: "upstream_error",
+          provider: provider?.name,
+          upstream_status: upstream.status,
+          ...(detail?.code ? { upstream_code: detail.code } : {}),
+        },
+      });
     }
 
     if (wantStream) {
