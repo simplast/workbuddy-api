@@ -51,6 +51,7 @@ npm start      # 生产
 | `CODEBUDDY_MODELS` | 否 | 逗号分隔的模型别名，默认 `default-model` |
 | `CODEBUDDY_TARGET_MODEL` | 否 | 实际上游模型名（别名未设映射时默认原样传递） |
 | `DEFAULT_MODEL` | 否 | 默认模型 |
+| `MODELS_VISIBLE` | 否 | `/v1/models` 与 `pi-catalog` 的展示白名单（逗号分隔，支持 `*`），只影响列表不影响路由 |
 | `PORT` | 否 | 默认 3456 |
 | `HOST` | 否 | 默认 127.0.0.1 |
 

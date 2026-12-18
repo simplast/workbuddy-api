@@ -5,6 +5,7 @@ import fs from "fs";
 import { config } from "./config.js";
 import { getModels } from "./models.js";
 import { upstreamURLFor } from "./lib/upstream.js";
+import { filterVisibleModels } from "./lib/visible-models.js";
 import { handleChatCompletions } from "./routes/openai.js";
 
 const app = express();
@@ -82,7 +83,9 @@ async function allModels() {
       console.error(`[models] ${provider.name}: ${err.message}`);
     }
   }
-  return models.map((m) => (m.listedId ? m : { ...m, upstreamId: m.id, listedId: m.id }));
+  const listed = models.map((m) => (m.listedId ? m : { ...m, upstreamId: m.id, listedId: m.id }));
+  // MODELS_VISIBLE 裁剪只作用于列表展示，上游目录本身照常加载（路由不受影响）。
+  return filterVisibleModels(listed);
 }
 
 // 列出可用模型
